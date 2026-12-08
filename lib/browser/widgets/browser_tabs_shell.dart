@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -10,38 +11,55 @@ import '../services/android_browser_channel.dart';
 import '../services/download_service.dart';
 import 'compact_browser_page.dart';
 
-/// Hosts several [CompactBrowserPage]s at once. Every tab keeps its own
-/// WebView alive (history, scroll position, form state) while another tab
-/// is shown, so the user can switch between pages freely.
+/// Hosts several [CompactBrowserPage]s at once. A tab that was not used for
+/// [sleepAfter] goes to sleep: its WebView is released and only its address,
+/// title and icon are kept. Opening it again loads the page from its address.
 class BrowserTabsShell extends StatefulWidget {
   const BrowserTabsShell({
     super.key,
     this.androidChannel,
     this.downloadService = const DownloadService(),
+    this.sleepAfter = const Duration(minutes: 5),
   });
 
   final AndroidBrowserChannel? androidChannel;
   final DownloadService downloadService;
+  final Duration sleepAfter;
 
   static const tabsKey = 'open_tabs_v1';
   static const activeTabKey = 'active_tab_v1';
   static const maxTabs = 30;
+  static const maxSavedIconBytes = 24 * 1024;
 
   @override
   State<BrowserTabsShell> createState() => _BrowserTabsShellState();
 }
 
 class _BrowserTab {
-  _BrowserTab({required this.id, required BrowserState initial})
-      : initialState = initial,
-        state = ValueNotifier<BrowserState>(initial);
+  _BrowserTab({
+    required this.id,
+    required BrowserState initial,
+    Uint8List? icon,
+  })  : initialState = initial,
+        state = ValueNotifier<BrowserState>(initial),
+        favicon = ValueNotifier<Uint8List?>(icon),
+        lastActive = DateTime.now();
 
   final int id;
-  final BrowserState initialState;
-  final ValueNotifier<BrowserState> state;
 
-  /// A restored tab only creates its WebView once the user opens it.
+  /// The state a new page for this tab starts from (updated on sleep).
+  BrowserState initialState;
+  final ValueNotifier<BrowserState> state;
+  final ValueNotifier<Uint8List?> favicon;
+  DateTime lastActive;
+
+  /// False while the tab sleeps: no WebView exists for it.
   bool materialized = false;
+
+  void dispose() {
+    state.dispose();
+    favicon.dispose();
+  }
 }
 
 class _BrowserTabsShellState extends State<BrowserTabsShell> {
@@ -52,6 +70,7 @@ class _BrowserTabsShellState extends State<BrowserTabsShell> {
   bool _ready = false;
   SharedPreferences? _preferences;
   Timer? _saveTimer;
+  Timer? _sleepTimer;
 
   static final String _homeUrl = const BrowserSettings.defaults().homeUrl;
 
@@ -60,16 +79,28 @@ class _BrowserTabsShellState extends State<BrowserTabsShell> {
     super.initState();
     _androidChannel = widget.androidChannel ?? AndroidBrowserChannel();
     _androidChannel.setOpenUrlHandler(_openIncomingUrl);
+    _sleepTimer = Timer.periodic(
+      const Duration(seconds: 30),
+      (_) => _sleepIdleTabs(),
+    );
     unawaited(_initialize());
   }
 
   @override
   void dispose() {
     _saveTimer?.cancel();
+    _sleepTimer?.cancel();
     for (final tab in _tabs) {
-      tab.state.dispose();
+      tab.dispose();
     }
     super.dispose();
+  }
+
+  _BrowserTab get _activeTab => _tabs[_activeIndex];
+
+  void _disposeLater(_BrowserTab tab) {
+    // Dispose after the frame so any listeners (the tabs sheet) detach first.
+    WidgetsBinding.instance.addPostFrameCallback((_) => tab.dispose());
   }
 
   Future<void> _initialize() async {
@@ -94,81 +125,116 @@ class _BrowserTabsShellState extends State<BrowserTabsShell> {
 
     setState(() {
       _preferences = preferences;
-      for (final url in restored) {
-        _tabs.add(_createTab(url));
-      }
+      _tabs.addAll(restored);
       if (_tabs.isEmpty) {
         _tabs.add(_createTab(_homeUrl));
       }
       _activeIndex = savedActive.clamp(0, _tabs.length - 1);
       if (initialUrl != null && initialUrl.isNotEmpty) {
-        _insertTabWithUrl(initialUrl);
+        _insertTab(initialUrl, background: false);
       }
-      _tabs[_activeIndex].materialized = true;
+      _activeTab
+        ..materialized = true
+        ..lastActive = DateTime.now();
       _ready = true;
     });
     _scheduleSave();
   }
 
-  List<String> _loadSavedTabs(SharedPreferences? preferences) {
+  List<_BrowserTab> _loadSavedTabs(SharedPreferences? preferences) {
     final raw = preferences?.getString(BrowserTabsShell.tabsKey);
     if (raw == null || raw.isEmpty) {
-      return <String>[];
+      return <_BrowserTab>[];
     }
     try {
       final decoded = jsonDecode(raw) as List<dynamic>;
-      return decoded
-          .map((item) => item.toString().trim())
-          .where((item) => item.isNotEmpty)
-          .take(BrowserTabsShell.maxTabs)
-          .toList(growable: false);
+      final tabs = <_BrowserTab>[];
+      for (final item in decoded.take(BrowserTabsShell.maxTabs)) {
+        String url;
+        String title = 'Net Flow';
+        Uint8List? icon;
+        if (item is Map) {
+          url = (item['url'] ?? '').toString().trim();
+          title = (item['title'] ?? 'Net Flow').toString();
+          final iconText = item['icon'];
+          if (iconText is String && iconText.isNotEmpty) {
+            try {
+              icon = base64Decode(iconText);
+            } catch (_) {
+              icon = null;
+            }
+          }
+        } else {
+          url = item.toString().trim();
+        }
+        if (url.isEmpty) {
+          continue;
+        }
+        tabs.add(_createTab(url, title: title, icon: icon));
+      }
+      return tabs;
     } catch (_) {
-      return <String>[];
+      return <_BrowserTab>[];
     }
   }
 
-  _BrowserTab _createTab(String url) {
+  _BrowserTab _createTab(String url, {String title = 'Net Flow', Uint8List? icon}) {
     return _BrowserTab(
       id: _nextId++,
-      initial: BrowserState(currentUrl: url),
+      initial: BrowserState(currentUrl: url, title: title),
+      icon: icon,
     );
   }
 
   bool _isHome(String url) => url == _homeUrl;
 
-  /// Opens [url] in a new tab right after the current one, or reuses the
-  /// current tab when it is an empty home page. Must run inside setState.
-  void _insertTabWithUrl(String url) {
-    final current = _tabs.isEmpty ? null : _tabs[_activeIndex];
-    final fresh = _createTab(url)..materialized = true;
-    if (current != null && _isHome(current.state.value.currentUrl)) {
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        current.state.dispose();
-      });
-      _tabs[_activeIndex] = fresh;
+  void _dropOldestIfFull() {
+    if (_tabs.length < BrowserTabsShell.maxTabs) {
       return;
     }
-    if (_tabs.length >= BrowserTabsShell.maxTabs) {
-      // Too many tabs: drop the oldest tab that is not the current one.
-      final dropIndex = _activeIndex == 0 ? 1 : 0;
-      final dropped = _tabs.removeAt(dropIndex);
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        dropped.state.dispose();
-      });
-      if (dropIndex < _activeIndex) {
-        _activeIndex--;
-      }
+    final dropIndex = _activeIndex == 0 ? 1 : 0;
+    _disposeLater(_tabs.removeAt(dropIndex));
+    if (dropIndex < _activeIndex) {
+      _activeIndex--;
     }
+  }
+
+  /// Opens [url] in a new tab right after the current one. A foreground open
+  /// reuses the current tab when it is an empty home page. Must run inside
+  /// setState. Returns the new tab.
+  _BrowserTab _insertTab(String url, {required bool background}) {
+    final fresh = _createTab(url)
+      ..materialized = true
+      ..lastActive = DateTime.now();
+    if (!background &&
+        _tabs.isNotEmpty &&
+        _isHome(_activeTab.state.value.currentUrl)) {
+      _disposeLater(_activeTab);
+      _tabs[_activeIndex] = fresh;
+      return fresh;
+    }
+    _dropOldestIfFull();
     final insertAt = _tabs.isEmpty ? 0 : _activeIndex + 1;
     _tabs.insert(insertAt, fresh);
-    _activeIndex = insertAt;
+    if (!background || _tabs.length == 1) {
+      _markLeaving();
+      _activeIndex = insertAt;
+    }
+    return fresh;
+  }
+
+  /// The tab being left keeps its last-used time from this moment.
+  void _markLeaving() {
+    if (_tabs.isNotEmpty && _activeIndex < _tabs.length) {
+      _activeTab.lastActive = DateTime.now();
+    }
   }
 
   Future<void> _openIncomingUrl(String url) async {
     if (!mounted || !_ready) {
       return;
     }
-    setState(() => _insertTabWithUrl(url));
+    setState(() => _insertTab(url, background: false));
     _scheduleSave();
   }
 
@@ -176,24 +242,34 @@ class _BrowserTabsShellState extends State<BrowserTabsShell> {
     if (!mounted) {
       return;
     }
-    setState(() => _insertTabWithUrl(url));
+    setState(() => _insertTab(url, background: false));
     _scheduleSave();
+  }
+
+  VoidCallback _openInBackgroundTab(String url) {
+    late _BrowserTab created;
+    setState(() {
+      created = _insertTab(url, background: true);
+    });
+    _scheduleSave();
+    return () {
+      if (!mounted) {
+        return;
+      }
+      final index = _tabs.indexOf(created);
+      if (index >= 0) {
+        _selectTab(index);
+      }
+    };
   }
 
   void _newHomeTab() {
     setState(() {
-      final fresh = _createTab(_homeUrl)..materialized = true;
-      if (_tabs.length >= BrowserTabsShell.maxTabs) {
-        final dropIndex = _activeIndex == 0 ? 1 : 0;
-        final dropped = _tabs.removeAt(dropIndex);
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        dropped.state.dispose();
-      });
-        if (dropIndex < _activeIndex) {
-          _activeIndex--;
-        }
-      }
-      _tabs.add(fresh);
+      _dropOldestIfFull();
+      _markLeaving();
+      _tabs.add(_createTab(_homeUrl)
+        ..materialized = true
+        ..lastActive = DateTime.now());
       _activeIndex = _tabs.length - 1;
     });
     _scheduleSave();
@@ -204,8 +280,13 @@ class _BrowserTabsShellState extends State<BrowserTabsShell> {
       return;
     }
     setState(() {
+      if (index != _activeIndex) {
+        _markLeaving();
+      }
       _activeIndex = index;
-      _tabs[index].materialized = true;
+      _activeTab
+        ..materialized = true
+        ..lastActive = DateTime.now();
     });
     _scheduleSave();
   }
@@ -215,54 +296,97 @@ class _BrowserTabsShellState extends State<BrowserTabsShell> {
       return;
     }
     setState(() {
-      final removed = _tabs.removeAt(index);
-      // Dispose after the frame so listeners in the sheet are detached first.
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        removed.state.dispose();
-      });
+      _disposeLater(_tabs.removeAt(index));
       if (_tabs.isEmpty) {
-        _tabs.add(_createTab(_homeUrl)..materialized = true);
+        _tabs.add(_createTab(_homeUrl));
         _activeIndex = 0;
       } else if (index < _activeIndex) {
         _activeIndex--;
       } else if (_activeIndex >= _tabs.length) {
         _activeIndex = _tabs.length - 1;
       }
-      _tabs[_activeIndex].materialized = true;
+      _activeTab
+        ..materialized = true
+        ..lastActive = DateTime.now();
     });
     _scheduleSave();
   }
 
   void _closeAllTabs() {
     setState(() {
-      final removed = List<_BrowserTab>.of(_tabs);
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        for (final tab in removed) {
-          tab.state.dispose();
-        }
-      });
+      for (final tab in _tabs) {
+        _disposeLater(tab);
+      }
       _tabs
         ..clear()
-        ..add(_createTab(_homeUrl)..materialized = true);
+        ..add(_createTab(_homeUrl)
+          ..materialized = true
+          ..lastActive = DateTime.now());
       _activeIndex = 0;
     });
     _scheduleSave();
   }
 
+  /// Releases the WebViews of tabs that were not used for a while.
+  void _sleepIdleTabs() {
+    if (!mounted || !_ready) {
+      return;
+    }
+    final now = DateTime.now();
+    var changed = false;
+    for (var i = 0; i < _tabs.length; i++) {
+      final tab = _tabs[i];
+      if (i == _activeIndex || !tab.materialized) {
+        continue;
+      }
+      if (now.difference(tab.lastActive) < widget.sleepAfter) {
+        continue;
+      }
+      final last = tab.state.value;
+      tab.initialState = BrowserState(
+        currentUrl: last.currentUrl,
+        title: last.title,
+      );
+      tab.materialized = false;
+      changed = true;
+    }
+    if (changed) {
+      setState(() {});
+    }
+  }
+
+  String _hostOf(String url) => Uri.tryParse(url)?.host ?? '';
+
   void _onTabStateChanged(_BrowserTab tab, BrowserState state) {
     if (!_tabs.contains(tab)) {
       return;
     }
-    final previousUrl = tab.state.value.currentUrl;
+    final previous = tab.state.value;
     tab.state.value = state;
-    if (previousUrl != state.currentUrl) {
+    if (_hostOf(previous.currentUrl) != _hostOf(state.currentUrl)) {
+      // A different site: its icon will arrive from the WebView.
+      tab.favicon.value = null;
+    }
+    if (tab == _activeTab) {
+      tab.lastActive = DateTime.now();
+    }
+    if (previous.currentUrl != state.currentUrl ||
+        previous.title != state.title) {
       _scheduleSave();
     }
   }
 
+  void _onTabFavicon(_BrowserTab tab, Uint8List icon) {
+    if (!_tabs.contains(tab) || icon.isEmpty) {
+      return;
+    }
+    tab.favicon.value = icon;
+    _scheduleSave();
+  }
+
   void _scheduleSave() {
     _saveTimer?.cancel();
-    _saveTimer = Timer(const Duration(milliseconds: 600), _saveTabs);
+    _saveTimer = Timer(const Duration(milliseconds: 800), _saveTabs);
   }
 
   Future<void> _saveTabs() async {
@@ -270,12 +394,22 @@ class _BrowserTabsShellState extends State<BrowserTabsShell> {
     if (preferences == null || _tabs.isEmpty) {
       return;
     }
-    final urls = _tabs
-        .map((tab) => tab.state.value.currentUrl)
-        .where((url) => url.isNotEmpty && url != 'about:blank')
-        .toList(growable: false);
+    final entries = <Map<String, String>>[];
+    for (final tab in _tabs) {
+      final state = tab.state.value;
+      if (state.currentUrl.isEmpty || state.currentUrl == 'about:blank') {
+        continue;
+      }
+      final icon = tab.favicon.value;
+      entries.add(<String, String>{
+        'url': state.currentUrl,
+        'title': state.title,
+        if (icon != null && icon.length <= BrowserTabsShell.maxSavedIconBytes)
+          'icon': base64Encode(icon),
+      });
+    }
     try {
-      await preferences.setString(BrowserTabsShell.tabsKey, jsonEncode(urls));
+      await preferences.setString(BrowserTabsShell.tabsKey, jsonEncode(entries));
       await preferences.setInt(BrowserTabsShell.activeTabKey, _activeIndex);
     } catch (_) {
       // Saving tabs is best effort only.
@@ -357,8 +491,43 @@ class _BrowserTabsShellState extends State<BrowserTabsShell> {
         tabCount: _tabs.length,
         onShowTabs: _showTabsSheet,
         onOpenInNewTab: _openInNewTab,
+        onOpenInBackgroundTab: _openInBackgroundTab,
         onStateChanged: (state) => _onTabStateChanged(tab, state),
+        onFaviconChanged: (icon) => _onTabFavicon(tab, icon),
       ),
+    );
+  }
+}
+
+class _TabIcon extends StatelessWidget {
+  const _TabIcon({required this.tab, required this.isHome});
+
+  final _BrowserTab tab;
+  final bool isHome;
+
+  @override
+  Widget build(BuildContext context) {
+    if (isHome) {
+      return const Icon(Icons.home_outlined, size: 22);
+    }
+    return ValueListenableBuilder<Uint8List?>(
+      valueListenable: tab.favicon,
+      builder: (context, icon, _) {
+        if (icon == null || icon.isEmpty) {
+          return const Icon(Icons.public, size: 22);
+        }
+        return ClipRRect(
+          borderRadius: BorderRadius.circular(4),
+          child: Image.memory(
+            icon,
+            width: 22,
+            height: 22,
+            fit: BoxFit.contain,
+            gaplessPlayback: true,
+            errorBuilder: (_, __, ___) => const Icon(Icons.public, size: 22),
+          ),
+        );
+      },
     );
   }
 }
@@ -432,52 +601,68 @@ class _TabsSheet extends StatelessWidget {
                     itemBuilder: (context, index) {
                       final tab = tabs[index];
                       final selected = index == activeIndex;
+                      final sleeping = !selected && !tab.materialized;
                       return ValueListenableBuilder<BrowserState>(
                         valueListenable: tab.state,
                         builder: (context, state, _) {
                           final isHome = state.currentUrl == homeUrl;
                           final title = isHome
                               ? 'דף הבית'
-                              : (state.title.isEmpty || state.title == 'Net Flow'
+                              : (state.title.isEmpty ||
+                                      state.title == 'Net Flow'
                                   ? _hostFor(state.currentUrl)
                                   : state.title);
-                          final subtitle =
+                          final host =
                               isHome ? 'Net Flow' : _hostFor(state.currentUrl);
-                          return Material(
-                            color: selected
-                                ? colorScheme.primaryContainer
-                                : colorScheme.surfaceContainerHighest
-                                    .withValues(alpha: 0.6),
-                            borderRadius: BorderRadius.circular(10),
-                            child: ListTile(
-                              key: Key('browser-tab-item-$index'),
-                              dense: true,
-                              shape: RoundedRectangleBorder(
-                                borderRadius: BorderRadius.circular(10),
+                          return Opacity(
+                            opacity: sleeping ? 0.7 : 1,
+                            child: Material(
+                              color: selected
+                                  ? colorScheme.primaryContainer
+                                  : colorScheme.surfaceContainerHighest
+                                      .withValues(alpha: 0.6),
+                              borderRadius: BorderRadius.circular(10),
+                              child: ListTile(
+                                key: Key('browser-tab-item-$index'),
+                                dense: true,
+                                shape: RoundedRectangleBorder(
+                                  borderRadius: BorderRadius.circular(10),
+                                ),
+                                leading: _TabIcon(tab: tab, isHome: isHome),
+                                title: Text(
+                                  title,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                                subtitle: Row(
+                                  children: [
+                                    if (sleeping) ...[
+                                      Icon(
+                                        Icons.bedtime_outlined,
+                                        size: 13,
+                                        color: colorScheme.onSurfaceVariant,
+                                      ),
+                                      const SizedBox(width: 3),
+                                      const Text('רדומה · '),
+                                    ],
+                                    Flexible(
+                                      child: Text(
+                                        host,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        textDirection: TextDirection.ltr,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                                trailing: IconButton(
+                                  key: Key('browser-tab-close-$index'),
+                                  tooltip: 'סגור כרטיסייה',
+                                  icon: const Icon(Icons.close, size: 20),
+                                  onPressed: () => onClose(index),
+                                ),
+                                onTap: () => onSelect(index),
                               ),
-                              leading: Icon(
-                                isHome ? Icons.home_outlined : Icons.public,
-                                size: 20,
-                              ),
-                              title: Text(
-                                title,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                              ),
-                              subtitle: Text(
-                                subtitle,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                textDirection: TextDirection.ltr,
-                                textAlign: TextAlign.right,
-                              ),
-                              trailing: IconButton(
-                                key: Key('browser-tab-close-$index'),
-                                tooltip: 'סגור כרטיסייה',
-                                icon: const Icon(Icons.close, size: 20),
-                                onPressed: () => onClose(index),
-                              ),
-                              onTap: () => onSelect(index),
                             ),
                           );
                         },

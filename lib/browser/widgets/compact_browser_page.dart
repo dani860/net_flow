@@ -1,7 +1,9 @@
 import 'dart:async';
+import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_inappwebview/flutter_inappwebview.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -59,6 +61,8 @@ class CompactBrowserPage extends StatefulWidget {
     this.onShowTabs,
     this.onOpenInNewTab,
     this.onStateChanged,
+    this.onFaviconChanged,
+    this.onOpenInBackgroundTab,
   });
 
   final Widget? webViewOverride;
@@ -95,6 +99,13 @@ class CompactBrowserPage extends StatefulWidget {
 
   /// Reports the page state so the tabs switcher can show titles/addresses.
   final ValueChanged<BrowserState>? onStateChanged;
+
+  /// Reports the site icon (PNG bytes) received by the WebView.
+  final ValueChanged<Uint8List>? onFaviconChanged;
+
+  /// Opens a link in a new background tab. Returns a callback that switches
+  /// to that tab.
+  final VoidCallback Function(String url)? onOpenInBackgroundTab;
 
   @override
   State<CompactBrowserPage> createState() => _CompactBrowserPageState();
@@ -1142,6 +1153,18 @@ class _CompactBrowserPageState extends State<CompactBrowserPage> {
         }
         return true;
       },
+      onReceivedIcon: (_, icon) {
+        if (!mounted || viewSeed != _webViewSeed) {
+          return;
+        }
+        widget.onFaviconChanged?.call(icon);
+      },
+      onLongPressHitTestResult: (controller, hitTestResult) {
+        if (!mounted || viewSeed != _webViewSeed) {
+          return;
+        }
+        unawaited(_handleLinkLongPress(controller, hitTestResult));
+      },
       onReceivedServerTrustAuthRequest: (_, __) async {
         return _netfreePolicy.serverTrustResponse();
       },
@@ -1199,6 +1222,130 @@ class _CompactBrowserPageState extends State<CompactBrowserPage> {
         return _handleGeolocation(origin);
       },
     );
+  }
+
+  Future<void> _handleLinkLongPress(
+    InAppWebViewController controller,
+    InAppWebViewHitTestResult hitTestResult,
+  ) async {
+    final type = hitTestResult.type;
+    if (type != InAppWebViewHitTestResultType.SRC_ANCHOR_TYPE &&
+        type != InAppWebViewHitTestResultType.SRC_IMAGE_ANCHOR_TYPE) {
+      return;
+    }
+    String? url =
+        type == InAppWebViewHitTestResultType.SRC_ANCHOR_TYPE
+            ? hitTestResult.extra
+            : null;
+    String? linkTitle;
+    try {
+      final href = await controller.requestFocusNodeHref();
+      final hrefUrl = href?.url?.toString();
+      if (hrefUrl != null && hrefUrl.isNotEmpty) {
+        url = hrefUrl;
+      }
+      linkTitle = href?.title;
+    } catch (_) {
+      // Fall back to the hit test result's address.
+    }
+    if (!mounted || url == null || url.isEmpty) {
+      return;
+    }
+    final lower = url.toLowerCase();
+    if (lower.startsWith('javascript:')) {
+      return;
+    }
+    final link = url;
+    final linkLabel = linkTitle?.trim() ?? '';
+    final openInBackground = widget.onOpenInBackgroundTab;
+
+    final choice = await showModalBottomSheet<String>(
+      context: context,
+      showDragHandle: true,
+      builder: (sheetContext) {
+        return Directionality(
+          textDirection: TextDirection.rtl,
+          child: SafeArea(
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  if (linkLabel.isNotEmpty)
+                    Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 8),
+                      child: Text(
+                        linkLabel,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: Theme.of(sheetContext).textTheme.titleSmall,
+                      ),
+                    ),
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(8, 2, 8, 8),
+                    child: Text(
+                      link,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      textDirection: TextDirection.ltr,
+                      textAlign: TextAlign.right,
+                      style: Theme.of(sheetContext).textTheme.bodySmall,
+                    ),
+                  ),
+                  if (openInBackground != null)
+                    ListTile(
+                      key: const Key('link-open-new-tab'),
+                      leading: const Icon(Icons.add_box_outlined),
+                      title: const Text('פתח בכרטיסייה חדשה'),
+                      onTap: () => Navigator.of(sheetContext).pop('new'),
+                    ),
+                  ListTile(
+                    key: const Key('link-open-here'),
+                    leading: const Icon(Icons.open_in_browser),
+                    title: const Text('פתח בכרטיסייה זו'),
+                    onTap: () => Navigator.of(sheetContext).pop('here'),
+                  ),
+                  ListTile(
+                    key: const Key('link-copy'),
+                    leading: const Icon(Icons.copy),
+                    title: const Text('העתק קישור'),
+                    onTap: () => Navigator.of(sheetContext).pop('copy'),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        );
+      },
+    );
+    if (!mounted || choice == null) {
+      return;
+    }
+    switch (choice) {
+      case 'new':
+        if (openInBackground == null) {
+          return;
+        }
+        final switchToTab = openInBackground(link);
+        ScaffoldMessenger.of(context).hideCurrentSnackBar();
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: const Text('נפתח בכרטיסייה חדשה'),
+            behavior: SnackBarBehavior.floating,
+            margin: const EdgeInsets.fromLTRB(12, 0, 12, 70),
+            action: SnackBarAction(label: 'מעבר', onPressed: switchToTab),
+          ),
+        );
+        break;
+      case 'here':
+        await _loadUrl(link);
+        break;
+      case 'copy':
+        await Clipboard.setData(ClipboardData(text: link));
+        _showBrowserSnackBar('הקישור הועתק');
+        break;
+    }
   }
 
   String _initialWebViewUrl() {
