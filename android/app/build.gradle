@@ -30,11 +30,22 @@ android {
         versionName = flutter.versionName
     }
 
+    signingConfigs {
+        // The CI keeps one fixed signing key (outside the repository) so
+        // every build installs as an update over the previous one.
+        if (System.getenv("NETFLOW_KEYSTORE")) {
+            tabs {
+                storeFile = file(System.getenv("NETFLOW_KEYSTORE"))
+                storePassword = System.getenv("NETFLOW_KEY_PASSWORD")
+                keyAlias = "netflow"
+                keyPassword = System.getenv("NETFLOW_KEY_PASSWORD")
+            }
+        }
+    }
+
     buildTypes {
         release {
-            // TODO: Add your own signing config for the release build.
-            // Signing with the debug keys for now, so `flutter run --release` works.
-            signingConfig = signingConfigs.debug
+            signingConfig = System.getenv("NETFLOW_KEYSTORE") ? signingConfigs.tabs : signingConfigs.debug
         }
     }
 }

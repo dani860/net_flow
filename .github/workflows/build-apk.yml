@@ -24,6 +24,27 @@ jobs:
           flutter-version: '3.44.9'
           cache: true
       - run: flutter config --jdk-dir "$JAVA_HOME"
+      - name: Restore the fixed signing key
+        id: signing-key
+        uses: actions/cache@v4
+        with:
+          path: ~/.netflow-signing
+          key: netflow-signing-key-v1
+      - name: Create the signing key on the first build
+        if: steps.signing-key.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p ~/.netflow-signing
+          openssl rand -hex 24 > ~/.netflow-signing/password
+          keytool -genkeypair -keystore ~/.netflow-signing/netflow.jks \
+            -storetype JKS -alias netflow -keyalg RSA -keysize 2048 \
+            -validity 10000 -dname "CN=Net Flow Tabs" \
+            -storepass "$(cat ~/.netflow-signing/password)" \
+            -keypass "$(cat ~/.netflow-signing/password)"
+      - name: Use the signing key
+        run: |
+          echo "NETFLOW_KEYSTORE=$HOME/.netflow-signing/netflow.jks" >> "$GITHUB_ENV"
+          echo "::add-mask::$(cat ~/.netflow-signing/password)"
+          echo "NETFLOW_KEY_PASSWORD=$(cat ~/.netflow-signing/password)" >> "$GITHUB_ENV"
       - run: flutter pub get
       - name: Build release APK
         run: |
