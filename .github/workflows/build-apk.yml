@@ -14,17 +14,31 @@ jobs:
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v5
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
+          flutter-version: '3.44.9'
           cache: true
       - run: flutter config --jdk-dir "$JAVA_HOME"
       - run: flutter pub get
-      - run: bash .github/scripts/build-android-apk.sh release
+      - name: Build release APK
+        run: |
+          set -o pipefail
+          if ! flutter build apk --release 2>&1 | tee build.log; then
+            grep -iE "error|wrong|failed|exception|incompatible|requires" build.log \
+              | grep -v "^\s*$" | head -40 > errors.txt || true
+            n=0
+            while IFS= read -r line; do
+              n=$((n+1)); [ $n -gt 9 ] && break
+              echo "::error::${line:0:900}"
+            done < errors.txt
+            echo "::error::$(tail -c 3000 build.log | tr '\n' ' ' | tr -s ' ')"
+            exit 1
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: net-flow-apk
