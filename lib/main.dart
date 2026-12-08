@@ -5,7 +5,7 @@ import 'package:flutter_inappwebview/flutter_inappwebview.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 
 import 'browser/services/netfree_browser_policy.dart';
-import 'browser/widgets/compact_browser_page.dart';
+import 'browser/widgets/browser_tabs_shell.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -42,7 +42,7 @@ class NetFlowApp extends StatelessWidget {
         ),
         visualDensity: VisualDensity.compact,
       ),
-      home: const CompactBrowserPage(),
+      home: const BrowserTabsShell(),
     );
   }
 }

@@ -53,6 +53,12 @@ class CompactBrowserPage extends StatefulWidget {
     this.androidChannel,
     this.downloadService = const DownloadService(),
     this.initialState = const BrowserState(),
+    this.handleAndroidIntents = true,
+    this.isActive = true,
+    this.tabCount = 1,
+    this.onShowTabs,
+    this.onOpenInNewTab,
+    this.onStateChanged,
   });
 
   final Widget? webViewOverride;
@@ -70,6 +76,25 @@ class CompactBrowserPage extends StatefulWidget {
   final AndroidBrowserChannel? androidChannel;
   final DownloadService downloadService;
   final BrowserState initialState;
+
+  /// When false, a parent (the tabs shell) owns the Android "open URL"
+  /// intents, so a page inside a tab does not register for them.
+  final bool handleAndroidIntents;
+
+  /// Whether this page is the tab currently shown to the user.
+  final bool isActive;
+
+  /// Number of open tabs, shown on the tabs button in the bottom bar.
+  final int tabCount;
+
+  /// Opens the tabs switcher. When null the tabs button is hidden.
+  final VoidCallback? onShowTabs;
+
+  /// Opens a link (for example target=_blank) in a new tab.
+  final ValueChanged<String>? onOpenInNewTab;
+
+  /// Reports the page state so the tabs switcher can show titles/addresses.
+  final ValueChanged<BrowserState>? onStateChanged;
 
   @override
   State<CompactBrowserPage> createState() => _CompactBrowserPageState();
@@ -97,6 +122,7 @@ class _CompactBrowserPageState extends State<CompactBrowserPage> {
   // WebView navigation event arrives.
   int _webViewEventRevision = 0;
   final NetfreeBrowserPolicy _netfreePolicy = const NetfreeBrowserPolicy();
+  BrowserState? _lastReportedState;
 
   @override
   void initState() {
@@ -104,7 +130,9 @@ class _CompactBrowserPageState extends State<CompactBrowserPage> {
     _state = widget.initialState;
     _webViewController = widget.webViewControllerOverride;
     _androidChannel = widget.androidChannel ?? AndroidBrowserChannel();
-    _androidChannel.setOpenUrlHandler(_openIncomingUrl);
+    if (widget.handleAndroidIntents) {
+      _androidChannel.setOpenUrlHandler(_openIncomingUrl);
+    }
     final events = widget.webViewTestEvents;
     if (events != null) {
       events.loadStarted = _handlePageLoadStart;
@@ -129,9 +157,47 @@ class _CompactBrowserPageState extends State<CompactBrowserPage> {
   }
 
   @override
+  void didUpdateWidget(covariant CompactBrowserPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.isActive && !oldWidget.isActive) {
+      // Another tab may have changed bookmarks or search history meanwhile.
+      final bookmarkStore = _bookmarkStore;
+      final searchHistoryStore = _searchHistoryStore;
+      if (bookmarkStore != null) {
+        _bookmarks = bookmarkStore.load();
+      }
+      if (searchHistoryStore != null) {
+        _searchHistory = searchHistoryStore.load();
+      }
+      unawaited(_refreshNavigationState());
+    }
+  }
+
+  @override
   void dispose() {
     widget.webViewTestEvents?.clear();
     super.dispose();
+  }
+
+  void _reportStateIfChanged() {
+    final callback = widget.onStateChanged;
+    if (callback == null) {
+      return;
+    }
+    final last = _lastReportedState;
+    if (last != null &&
+        last.currentUrl == _state.currentUrl &&
+        last.title == _state.title &&
+        last.isLoading == _state.isLoading) {
+      return;
+    }
+    _lastReportedState = _state;
+    final snapshot = _state;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) {
+        callback(snapshot);
+      }
+    });
   }
 
   Future<void> _initialize() async {
@@ -141,7 +207,8 @@ class _CompactBrowserPageState extends State<CompactBrowserPage> {
     final settingsStore = SettingsStore(preferences);
     final permissionStore = SitePermissionStore(preferences);
 
-    final initialUrl = await _safeGetInitialUrl();
+    final initialUrl =
+        widget.handleAndroidIntents ? await _safeGetInitialUrl() : null;
     if (!mounted) {
       return;
     }
@@ -1065,6 +1132,11 @@ class _CompactBrowserPageState extends State<CompactBrowserPage> {
       shouldOverrideUrlLoading: (_, action) => _handleNavigation(action),
       onCreateWindow: (controller, action) async {
         final url = action.request.url;
+        final openInNewTab = widget.onOpenInNewTab;
+        if (url != null && openInNewTab != null) {
+          openInNewTab(url.toString());
+          return false;
+        }
         if (url != null) {
           await controller.loadUrl(urlRequest: URLRequest(url: url));
         }
@@ -1147,6 +1219,7 @@ class _CompactBrowserPageState extends State<CompactBrowserPage> {
   @override
   Widget build(BuildContext context) {
     final showHome = _isHomeUrl(_state.currentUrl);
+    _reportStateIfChanged();
 
     return Scaffold(
       backgroundColor: Theme.of(context).colorScheme.surface,
@@ -1188,6 +1261,8 @@ class _CompactBrowserPageState extends State<CompactBrowserPage> {
               onForward: _state.canGoForward ? _goForward : null,
               onBack: _state.canGoBack ? _goBack : null,
               onMenu: _showMenu,
+              tabCount: widget.tabCount,
+              onTabs: widget.onShowTabs,
             ),
           ),
         ],
@@ -1205,9 +1280,13 @@ class _BrowserBottomBar extends StatelessWidget {
     required this.onForward,
     required this.onBack,
     required this.onMenu,
+    this.tabCount = 1,
+    this.onTabs,
   });
 
   final BrowserState state;
+  final int tabCount;
+  final VoidCallback? onTabs;
   final VoidCallback onHome;
   final VoidCallback onReload;
   final VoidCallback onStop;
@@ -1270,6 +1349,16 @@ class _BrowserBottomBar extends StatelessWidget {
                   ),
                 ),
                 const _BottomBarSeparator(index: 3),
+                if (onTabs != null) ...[
+                  Expanded(
+                    child: _TabsCountButton(
+                      key: const Key('browser-tabs-button'),
+                      count: tabCount,
+                      onPressed: onTabs!,
+                    ),
+                  ),
+                  const _BottomBarSeparator(index: 4),
+                ],
                 Expanded(
                   child: _BottomBarButton(
                     key: const Key('browser-menu-button'),
@@ -1341,6 +1430,56 @@ class _BottomBarButton extends StatelessWidget {
             height: 48,
             child: Center(
               child: Icon(icon, size: 21, color: foreground),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _TabsCountButton extends StatelessWidget {
+  const _TabsCountButton({
+    super.key,
+    required this.count,
+    required this.onPressed,
+  });
+
+  final int count;
+  final VoidCallback onPressed;
+
+  @override
+  Widget build(BuildContext context) {
+    final colorScheme = Theme.of(context).colorScheme;
+    final label = count > 99 ? ':)' : '$count';
+    return Tooltip(
+      message: 'כרטיסיות פתוחות',
+      child: Material(
+        color: Colors.transparent,
+        child: InkWell(
+          onTap: onPressed,
+          borderRadius: BorderRadius.circular(7),
+          child: SizedBox(
+            height: 48,
+            child: Center(
+              child: Container(
+                width: 22,
+                height: 22,
+                alignment: Alignment.center,
+                decoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(5),
+                  border: Border.all(color: colorScheme.onSurface, width: 1.7),
+                ),
+                child: Text(
+                  label,
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w700,
+                    color: colorScheme.onSurface,
+                    height: 1,
+                  ),
+                ),
+              ),
             ),
           ),
         ),
