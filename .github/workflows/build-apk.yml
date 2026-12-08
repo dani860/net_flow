@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   apk:
@@ -45,3 +45,12 @@ jobs:
           path: build/app/outputs/flutter-apk/app-release.apk
           if-no-files-found: error
           retention-days: 14
+      - name: Publish APK as a release file
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp build/app/outputs/flutter-apk/app-release.apk net_flow_tabs.apk
+          gh release delete tabs-build --yes --cleanup-tag || true
+          gh release create tabs-build net_flow_tabs.apk \
+            --target "$GITHUB_SHA" --prerelease \
+            --title "Net Flow with tabs" --notes "APK built from $GITHUB_SHA"
